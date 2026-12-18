@@ -3,7 +3,7 @@ use clap::{ArgGroup, Parser};
 use jmap::Jmap;
 use jmap_dumper::{ConfigOverrides, DumpOptions, Input, diag, into_header, structs::Structs};
 use std::io::{Cursor, Write};
-use std::{collections::BTreeMap, fs::File, io::BufWriter, path::PathBuf};
+use std::{fs::File, io::BufWriter, path::PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None,
@@ -278,20 +278,46 @@ fn obj_name(path: &str) -> &str {
 fn into_usmap(reflection_data: &Jmap) -> usmap::Usmap {
     let mut enums = vec![];
     let mut structs = vec![];
+    let mut ppth = usmap::ExtPpth {
+        version: 0,
+        enums: vec![],
+        structs: vec![],
+    };
+    let mut eatr = usmap::ExtEatr {
+        version: 0,
+        enum_flags: vec![],
+        struct_flags: vec![],
+    };
 
     for (path, obj) in &reflection_data.objects {
+        // read_path separates the package with '.' and nested outers with ':'.
+        let package = path.split('.').next().unwrap();
         let struct_ = match &obj {
-            jmap::ObjectType::ScriptStruct(obj) => Some(&obj.r#struct),
-            jmap::ObjectType::Class(obj) => Some(&obj.r#struct),
+            jmap::ObjectType::ScriptStruct(obj) => Some((
+                &obj.r#struct,
+                usmap::FlagsType::Struct,
+                obj.struct_flags.bits(),
+            )),
+            jmap::ObjectType::Class(obj) => Some((
+                &obj.r#struct,
+                usmap::FlagsType::Class,
+                obj.class_flags.bits(),
+            )),
             _ => None,
         };
-        if let Some(s) = struct_ {
+        if let Some((s, type_, value)) = struct_ {
             let mut properties = vec![];
             let mut index = 0;
             for prop in &s.properties {
                 properties.push(into_usmap_prop(index, prop));
                 index += prop.array_dim;
             }
+            ppth.structs.push(package.to_owned());
+            eatr.struct_flags.push(usmap::StructFlags {
+                type_,
+                value,
+                prop_flags: s.properties.iter().map(|p| p.flags.bits()).collect(),
+            });
             structs.push(usmap::Struct {
                 name: obj_name(path).to_string(),
                 super_struct: s.super_struct.as_ref().map(|s| obj_name(s).to_string()),
@@ -299,7 +325,7 @@ fn into_usmap(reflection_data: &Jmap) -> usmap::Usmap {
             });
         } else if let Some(e) = obj.get_enum() {
             let prefix = format!("{}::", obj_name(path));
-            let mut entries = BTreeMap::new();
+            let mut entries = Vec::with_capacity(e.names.len());
             for (name, value) in &e.names {
                 let variant_name = if let Some(variant_name) = name.strip_prefix(&prefix) {
                     variant_name
@@ -307,8 +333,10 @@ fn into_usmap(reflection_data: &Jmap) -> usmap::Usmap {
                     assert!(!name.contains("::"), "enum prefix was not stripped");
                     name
                 };
-                entries.insert(*value, variant_name.to_string());
+                entries.push((*value, variant_name.to_string()));
             }
+            ppth.enums.push(package.to_owned());
+            eatr.enum_flags.push(e.enum_flags.map_or(0, |f| u32::from(f.bits())));
             enums.push(usmap::Enum {
                 name: obj_name(path).to_string(),
                 entries,
@@ -319,10 +347,13 @@ fn into_usmap(reflection_data: &Jmap) -> usmap::Usmap {
     usmap::Usmap {
         enums,
         structs,
-        cext: None,
-        eatr: None,
+        cext: Some(usmap::ExtCext {
+            version: 0,
+            num_ext: 2,
+        }),
+        eatr: Some(eatr),
         envp: None,
-        ppth: None,
+        ppth: Some(ppth),
     }
 }
 
@@ -411,4 +442,84 @@ fn into_usmap_prop_inner(prop: &jmap::PropertyType) -> usmap::PropertyInner {
         PT::Utf8Str => PI::Utf8Str,
         PT::AnsiStr => PI::AnsiStr,
     }
+}
+
+#[test]
+fn export_package_paths_flags_and_enum_aliases() -> anyhow::Result<()> {
+    let object = jmap::Object {
+        address: 0.into(),
+        vtable: 0.into(),
+        object_flags: jmap::EObjectFlags::empty(),
+        outer: None,
+        class: String::new(),
+        children: Default::default(),
+        property_values: jmap::ValuesWrapper::Value(Default::default()),
+    };
+    let e = jmap::Enum {
+        object: object.clone(),
+        cpp_type: String::new(),
+        cpp_form: jmap::ECppForm::EnumClass,
+        enum_flags: Some(jmap::EEnumFlags::Flags),
+        names: vec![("E::A".into(), 3), ("E::B".into(), 0), ("E::C".into(), 3)],
+    };
+    let s = jmap::ScriptStruct {
+        struct_flags: jmap::EStructFlags::STRUCT_Native,
+        r#struct: jmap::Struct {
+            object,
+            super_struct: None,
+            properties_size: 8,
+            min_alignment: 4,
+            script: vec![],
+            properties: vec![jmap::Property {
+                address: 0.into(),
+                name: "Values".into(),
+                offset: 0,
+                array_dim: 2,
+                size: 4,
+                r#type: jmap::PropertyType::Int,
+                flags: jmap::EPropertyFlags::CPF_SaveGame,
+            }],
+        },
+    };
+    let class = jmap::Class {
+        r#struct: s.r#struct.clone(),
+        class_flags: jmap::EClassFlags::CLASS_Abstract,
+        class_cast_flags: jmap::EClassCastFlags::empty(),
+        class_default_object: None,
+        instance_vtable: None,
+        interfaces: vec![],
+    };
+    let map = into_usmap(&Jmap {
+        metadata: None,
+        image_base_address: 0.into(),
+        objects: [
+            ("/Script/Test.E".into(), jmap::ObjectType::Enum(e)),
+            ("/Game/A.A_C:Data".into(), jmap::ObjectType::ScriptStruct(s)),
+            ("/Script/Other.Data".into(), jmap::ObjectType::Class(class)),
+        ]
+        .into(),
+        names: None,
+        vtables: Default::default(),
+    });
+    let mut bytes = vec![];
+    map.write(&mut bytes)?;
+    let result = usmap::Usmap::read(&mut bytes.as_slice())?;
+    assert_eq!(map, result);
+    assert_eq!(result.cext.unwrap().num_ext, 2);
+    let paths = result.ppth.unwrap();
+    assert_eq!(paths.enums, ["/Script/Test"]);
+    assert_eq!(paths.structs, ["/Game/A", "/Script/Other"]);
+    assert_eq!(result.structs[0].name, result.structs[1].name);
+    let flags = result.eatr.unwrap();
+    assert_eq!(flags.enum_flags, [1]);
+    assert_eq!(flags.struct_flags[0].type_, usmap::FlagsType::Struct);
+    assert_eq!(flags.struct_flags[0].value, 1);
+    assert_eq!(flags.struct_flags[0].prop_flags, [0x01000000]);
+    assert_eq!(flags.struct_flags[1].type_, usmap::FlagsType::Class);
+    assert_eq!(flags.struct_flags[1].value, 1);
+    assert_eq!(
+        result.enums[0].entries,
+        [(3, "A".into()), (0, "B".into()), (3, "C".into())]
+    );
+    Ok(())
 }

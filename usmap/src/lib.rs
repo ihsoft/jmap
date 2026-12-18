@@ -1,7 +1,7 @@
 mod compression;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     io::{Read, Seek, Write},
 };
 
@@ -357,11 +357,14 @@ pub struct Struct {
     pub super_struct: Option<String>,
     pub properties: Vec<Property>,
 }
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Enum {
     #[serde(rename = "$key$")]
     pub name: String,
-    pub entries: BTreeMap<i64, String>,
+    // Keep aliases and declaration order. Also accept legacy JSON keyed by value.
+    #[serde_as(as = "serde_with::PickFirst<(_, serde_with::Map<serde_with::DisplayFromStr, _>)>")]
+    pub entries: Vec<(i64, String)>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Property {
@@ -591,12 +594,12 @@ fn read_enums<S: Read>(s: &mut SerCtx<S>) -> Result<Vec<Enum>> {
 
     for _ in 0..size {
         let name = s.read_name()?;
-        let mut entries = BTreeMap::new();
         let num_entries = if s.header.version >= UsmapVersion::LargeEnums {
             s.read_u16::<LE>()? as usize
         } else {
             s.read_u8()? as usize
         };
+        let mut entries = Vec::with_capacity(num_entries);
         for i in 0..num_entries {
             let value = if s.header.version >= UsmapVersion::ExplicitEnumValues {
                 s.read_i64::<LE>()?
@@ -604,7 +607,7 @@ fn read_enums<S: Read>(s: &mut SerCtx<S>) -> Result<Vec<Enum>> {
                 i as i64
             };
             let name = s.read_name()?;
-            entries.insert(value, name);
+            entries.push((value, name));
         }
         enums.push(Enum { name, entries });
     }
@@ -657,7 +660,7 @@ fn read_structs<S: Read>(s: &mut SerCtx<S>) -> Result<Vec<Struct>> {
         }
         assert_eq!(
             prop_count,
-            properties.iter().map(|p| p.array_dim as u16).sum(),
+            properties.iter().map(|p| p.array_dim as u16).sum::<u16>(),
             "prop count mismatch"
         );
         structs.push(Struct {
@@ -929,6 +932,15 @@ impl ExtEnvp {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn enum_json_accepts_legacy_entries_and_preserves_aliases() -> Result<()> {
+        let mut e: Enum = serde_json::from_str(r#"{"$key$":"E","entries":{"-1":"A"}}"#)?;
+        assert_eq!(e.entries, [(-1, "A".into())]);
+        e.entries.push((-1, "Alias".into()));
+        assert_eq!(serde_json::from_str::<Enum>(&serde_json::to_string(&e)?)?, e);
+        Ok(())
+    }
 
     fn test_usmap(path: &str) -> Result<()> {
         let input = &mut std::io::Cursor::new(std::fs::read(path)?);

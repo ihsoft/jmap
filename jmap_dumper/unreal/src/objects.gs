@@ -185,6 +185,7 @@ class UEnum : UField {
     NamesType Names;
 
     ECppForm CppForm;
+    if (UE_VERSION >= 508) uint8_t UnderlyingType;
 
     if (UE_VERSION >= 426) EEnumFlags EnumFlags;
     if (UE_VERSION >= 505) FName EnumPackage;
